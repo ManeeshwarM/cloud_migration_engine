@@ -1,0 +1,111 @@
+---
+- name: Cloud Migration Wave Executor
+  hosts: migration_targets
+  gather_facts: true
+  vars:
+    wave: "{{ wave | default('1') }}"
+    target_cloud: "{{ target_cloud | default('aws') }}"
+    dry_run: "{{ dry_run | default(false) }}"
+
+  pre_tasks:
+    - name: Verify connectivity to source hosts
+      ping:
+
+    - name: Check disk space on source
+      shell: df -h / | awk 'NR==2{print $5}' | sed 's/%//'
+      register: disk_usage
+      failed_when: disk_usage.stdout | int > 85
+
+    - name: Create migration snapshot
+      block:
+        - name: Snapshot EBS volumes (AWS target)
+          amazon.aws.ec2_snapshot:
+            region: "{{ aws_region }}"
+            device_name: /dev/xvda
+            instance_id: "{{ ec2_instance_id }}"
+            description: "Pre-migration snapshot wave {{ wave }}"
+            wait: true
+          when: target_cloud == 'aws' and not dry_run
+
+  tasks:
+    - name: Stop application services
+      service:
+        name: "{{ item }}"
+        state: stopped
+      loop: "{{ app_services }}"
+      when: not dry_run
+
+    - name: Export database dumps
+      shell: |
+        pg_dump -h {{ db_host }} -U {{ db_user }} {{ db_name }} \
+          | gzip > /tmp/db_{{ db_name }}_{{ ansible_date_time.epoch }}.sql.gz
+      environment:
+        PGPASSWORD: "{{ db_password }}"
+      when: migrate_database | default(false)
+
+    - name: Sync application data to S3
+      amazon.aws.aws_s3:
+        bucket: "{{ migration_s3_bucket }}"
+        object: "migrations/wave{{ wave }}/{{ inventory_hostname }}/app-data.tar.gz"
+        src: /tmp/app-data.tar.gz
+        mode: put
+      when: target_cloud == 'aws' and not dry_run
+
+    - name: Containerize legacy application
+      docker_image:
+        name: "{{ ecr_registry }}/{{ app_name }}:migrated-{{ ansible_date_time.date }}"
+        source: build
+        build:
+          path: "{{ app_source_dir }}"
+          dockerfile: Dockerfile.migration
+      when: containerize | default(false)
+
+    - name: Push to container registry
+      docker_image:
+        name: "{{ ecr_registry }}/{{ app_name }}:migrated-{{ ansible_date_time.date }}"
+        push: true
+        source: local
+      when: containerize | default(false) and not dry_run
+
+    - name: Deploy to Kubernetes via ArgoCD
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('template', 'templates/argocd-app.yaml.j2') }}"
+      when: deploy_k8s | default(false) and not dry_run
+
+  post_tasks:
+    - name: Run smoke tests against new environment
+      uri:
+        url: "{{ new_endpoint }}/health"
+        method: GET
+        status_code: 200
+      register: health_check
+      retries: 5
+      delay: 10
+      until: health_check.status == 200
+      when: not dry_run
+
+    - name: Update DNS to new endpoint
+      amazon.aws.route53:
+        state: present
+        zone: "{{ dns_zone }}"
+        record: "{{ app_domain }}"
+        type: CNAME
+        ttl: 60
+        value: "{{ new_endpoint }}"
+        overwrite: true
+      when: update_dns | default(false) and not dry_run
+
+    - name: Generate migration report
+      template:
+        src: templates/migration-report.j2
+        dest: "/tmp/migration-report-{{ inventory_hostname }}.txt"
+
+    - name: Send migration success notification
+      slack:
+        token: "{{ slack_token }}"
+        channel: "#migrations"
+        msg: "Migration complete: {{ inventory_hostname }} -> {{ target_cloud }} (wave {{ wave }})"
+        color: good
+      when: not dry_run
+      delegate_to: localhost
